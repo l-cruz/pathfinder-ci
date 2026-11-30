@@ -1,0 +1,157 @@
+name: CI Pipeline
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  archetype:
+    runs-on: ubuntu-22.04
+    outputs:
+      group: ${{ steps.coords.outputs.group }}
+      artifact: ${{ steps.coords.outputs.artifact }}
+      version: ${{ steps.coords.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - name: Check pom.xml exists
+        run: |
+          if [ -f pom.xml ]; then
+            echo "pom.xml found"
+          else
+            echo "Error: pom.xml not found."
+            exit 1
+          fi
+
+      - name: Extract Maven coordinates
+        id: coords
+        run: |
+          GROUP=$(mvn help:evaluate -Dexpression=project.groupId -q -DforceStdout)
+          ARTIFACT=$(mvn help:evaluate -Dexpression=project.artifactId -q -DforceStdout)
+          VERSION=$(mvn help:evaluate -Dexpression=project.version -q -DforceStdout)
+          echo "group=${GROUP}" >> "$GITHUB_OUTPUT"
+          echo "artifact=${ARTIFACT}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Coordenadas: ${GROUP}:${ARTIFACT}:${VERSION}"
+
+  build:
+    runs-on: ubuntu-22.04
+    needs: archetype
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - name: Restore Maven cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: maven-dependencies-${{ needs.archetype.outputs.artifact }}-${{ needs.archetype.outputs.version }}-${{ hashFiles('**/pom.xml') }}
+          restore-keys: |
+            maven-dependencies-${{ needs.archetype.outputs.artifact }}-
+
+      - name: Build, test and package
+        run: mvn -B clean compile test package verify -Djacoco.haltOnFailure=false
+
+      - name: Upload JAR (solo master)
+        if: github.ref == 'refs/heads/master'
+        uses: actions/upload-artifact@v4
+        with:
+          name: jar
+          path: target/${{ needs.archetype.outputs.artifact }}-${{ needs.archetype.outputs.version }}.jar
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload coverage report
+        uses: actions/upload-artifact@v4
+        with:
+          name: jacoco-report
+          path: target/site/jacoco/
+          if-no-files-found: error
+          retention-days: 7
+
+  coverage-check:
+    runs-on: ubuntu-22.04
+    needs: build
+    outputs:
+      coverage: ${{ steps.check.outputs.coverage }}
+    steps:
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - name: Download coverage report
+        uses: actions/download-artifact@v4
+        with:
+          name: jacoco-report
+          path: coverage
+
+      - name: Check coverage threshold
+        id: check
+        run: |
+          THRESHOLD=80
+          REPORT=coverage/jacoco.xml
+          if [ ! -f "$REPORT" ]; then
+            echo "Error: $REPORT not found."
+            exit 1
+          fi
+          # El ultimo <counter type="LINE"> del XML es el total del proyecto
+          LINE_COUNTER=$(grep -o '<counter type="LINE"[^>]*/>' "$REPORT" | tail -n 1)
+          MISSED=$(echo "$LINE_COUNTER" | sed -E 's/.*missed="([0-9]+)".*/\1/')
+          COVERED=$(echo "$LINE_COUNTER" | sed -E 's/.*covered="([0-9]+)".*/\1/')
+          COVERAGE=$(awk -v c="$COVERED" -v m="$MISSED" 'BEGIN { printf "%.2f", 100 * c / (c + m) }')
+          echo "coverage=${COVERAGE}" >> "$GITHUB_OUTPUT"
+          echo "Line coverage: ${COVERAGE}% (covered=${COVERED}, missed=${MISSED})"
+          if awk -v c="$COVERAGE" -v t="$THRESHOLD" 'BEGIN { exit !(c < t) }'; then
+            echo "Coverage below threshold: ${COVERAGE}% < ${THRESHOLD}%"
+            exit 1
+          fi
+          echo "Coverage meets the threshold: ${COVERAGE}%"
+
+      - name: Resumen (solo master)
+        if: github.ref == 'refs/heads/master'
+        run: echo "### Cobertura de lineas en master: ${{ steps.check.outputs.coverage }}%" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Resumen (solo pull request)
+        if: github.event_name == 'pull_request'
+        run: echo "### Cobertura del PR #${{ github.event.pull_request.number }}: ${{ steps.check.outputs.coverage }}%" >> "$GITHUB_STEP_SUMMARY"
+
+  compatibility:
+    name: compat (${{ matrix.os }}, ${{ matrix.distribution }} ${{ matrix.java }})
+    needs: archetype
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+        distribution: [temurin, zulu]
+        java: ['21']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          java-version: ${{ matrix.java }}
+          distribution: ${{ matrix.distribution }}
+          cache: maven
+      - name: Run tests
+        run: mvn -B clean test
